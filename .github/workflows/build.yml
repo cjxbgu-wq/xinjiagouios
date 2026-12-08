@@ -18,14 +18,25 @@ jobs:
         run: |
           find . -name 'postinst' -o -name 'preinst' -o -name 'postrm' | xargs -r chmod +x
 
+      # ★ 修正 1：去掉 libtinfo5、ldid，改用 libtinfo-dev
       - name: Install Linux deps
         run: |
           sudo apt-get update
           sudo apt-get install -y \
             build-essential clang lld cmake ninja-build \
-            libssl-dev libplist-dev libpng-dev zlib1g-dev \
-            libtinfo5 xz-utils dpkg fakeroot ldid \
-            git curl pkg-config libxml2-dev
+            libssl-dev libplist-dev libcrypto++-dev libpng-dev zlib1g-dev \
+            libtinfo-dev libncurses-dev xz-utils dpkg fakeroot \
+            git curl pkg-config libxml2-dev libbz2-dev
+
+      # ★ 修正 2：ldid 从源码编（Ubuntu 仓库没有这个包）
+      - name: Build ldid from source
+        run: |
+          git clone --depth 1 https://github.com/ProcursusTeam/ldid.git /tmp/ldid
+          cd /tmp/ldid
+          git submodule update --init --recursive
+          make -j$(nproc)
+          sudo install -m755 ./ldid /usr/local/bin/ldid
+          ldid -v 2>&1 | head -1 || echo "ldid installed (no -v support)"
 
       - name: Build cctools-port (Apple ld + nm + strip on Linux)
         run: |
@@ -34,7 +45,6 @@ jobs:
           ./configure --prefix=/usr/local --target=arm64-apple-darwin
           make -j$(nproc)
           sudo make install
-          # 验证
           arm64-apple-darwin-ld -v
           arm64-apple-darwin-strip -V 2>&1 | head -1
 
@@ -49,7 +59,6 @@ jobs:
         run: |
           git clone --recursive --depth 1 https://github.com/theos/theos.git $THEOS
           mkdir -p $THEOS/sdks
-          # 用 17.5 SDK，minos=16.0 产物在 18-26 上全兼容
           curl -fL -o /tmp/sdk.tar.xz \
             https://github.com/theos/sdks/releases/download/master/iPhoneOS17.5.sdk.tar.xz
           tar -xJf /tmp/sdk.tar.xz -C $THEOS/sdks
@@ -57,8 +66,7 @@ jobs:
 
       - name: Build
         run: |
-          export PATH=$THEOS/bin:$PATH
-          # Linux 下 Theos 需要指定工具链前缀
+          export PATH=$THEOS/bin:/usr/local/bin:$PATH
           export CC=clang
           export CXX=clang++
           export LD=arm64-apple-darwin-ld
@@ -73,10 +81,9 @@ jobs:
           dpkg-deb -I "$DEB"
           mkdir -p verify && dpkg-deb -x "$DEB" verify
           DYLIB=$(find verify -name 'VcamLite.dylib' | head -1)
-          lipo -info "$DYLIB" || file "$DYLIB"
-          # Linux 上 lipo 可能不可用，用 file 兜底
+          file "$DYLIB"
           file "$DYLIB" | grep -q 'Mach-O' && echo "OK Mach-O"
-          nm -arch arm64 "$DYLIB" 2>/dev/null | head -3 || true
+          lipo -info "$DYLIB" 2>/dev/null || true
 
       - name: Upload
         uses: actions/upload-artifact@v4
