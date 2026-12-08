@@ -17,7 +17,6 @@ jobs:
       - name: Fix exec bits
         run: |
           find . -name 'postinst' -o -name 'preinst' -o -name 'postrm' | xargs -r chmod +x
-          echo "== check CRLF =="
           find . \( -name '*.m' -o -name '*.h' -o -name 'Makefile' -o -name 'control' -o -name '*.plist' \) \
             -exec file {} \; | grep -i crlf && echo "WARN: CRLF found" || echo "OK: no CRLF"
 
@@ -68,7 +67,6 @@ jobs:
             sudo make install
             sudo ldconfig
           fi
-          echo "== BlocksRuntime check =="
           ldconfig -p | grep -i BlocksRuntime || (echo "FATAL: libBlocksRuntime.so missing" && exit 1)
           if [ ! -f /usr/include/Block.h ] && [ ! -f /usr/local/include/Block.h ]; then
             echo "FATAL: Block.h missing"
@@ -86,12 +84,13 @@ jobs:
             git clone --depth 1 --branch swift-5.10.1-RELEASE \
               https://github.com/apple/swift-corelibs-libdispatch.git /tmp/libdispatch
             cd /tmp/libdispatch
-            # ★ 关键：显式 Clang + 关掉新 Clang 引入的 cast-function-type 系列 -Werror
+            # ★ 关键：一组特异性的 -Wno- / -Wno-error=，覆盖 libdispatch 的 -Werror
+            # 特异性选项优先级高于通用 -Werror，不受编译命令中先后顺序影响
             cmake -B build -G Ninja \
               -DCMAKE_C_COMPILER=$(which clang) \
               -DCMAKE_CXX_COMPILER=$(which clang++) \
-              -DCMAKE_C_FLAGS="-Wno-error=cast-function-type-mismatch -Wno-error=cast-function-type-strict -Wno-error" \
-              -DCMAKE_CXX_FLAGS="-Wno-error=cast-function-type-mismatch -Wno-error=cast-function-type-strict -Wno-error" \
+              -DCMAKE_C_FLAGS="-Wno-error=cast-function-type-mismatch -Wno-error=cast-function-type-strict -Wno-sign-conversion -Wno-shorten-64-to-32 -Wno-conversion -Wno-deprecated-declarations -Wno-unused-parameter -Wno-missing-prototypes -Wno-documentation -Wno-error" \
+              -DCMAKE_CXX_FLAGS="-Wno-error=cast-function-type-mismatch -Wno-error=cast-function-type-strict -Wno-sign-conversion -Wno-shorten-64-to-32 -Wno-conversion -Wno-deprecated-declarations -Wno-unused-parameter -Wno-missing-prototypes -Wno-documentation -Wno-error" \
               -DCMAKE_BUILD_TYPE=Release \
               -DCMAKE_INSTALL_PREFIX=/usr/local \
               -DBUILD_TESTING=OFF
@@ -99,7 +98,6 @@ jobs:
             sudo cmake --install build
             sudo ldconfig
           fi
-          echo "== libdispatch check =="
           ldconfig -p | grep -i 'libdispatch' || (echo "FATAL: libdispatch.so missing" && exit 1)
           if [ ! -f /usr/include/dispatch/dispatch.h ] && [ ! -f /usr/local/include/dispatch/dispatch.h ]; then
             echo "FATAL: dispatch.h missing"
@@ -114,7 +112,6 @@ jobs:
           ./configure --prefix=/usr/local --target=arm64-apple-darwin
           make -j$(nproc)
           sudo make install
-          echo "== toolchain prefix check =="
           ls /usr/local/bin | grep -E '(aarch64|arm64)-apple-darwin' | head -20
           if command -v arm64-apple-darwin-ld >/dev/null 2>&1; then
             echo "PREFIX=arm64-apple-darwin"
@@ -161,17 +158,12 @@ jobs:
         run: |
           set -e
           DEB=$(ls packages/*.deb | head -1)
-          echo "== DEB info =="
           dpkg-deb -I "$DEB"
-          echo "== DEB contents =="
           dpkg-deb -c "$DEB"
-
           mkdir -p verify
           dpkg-deb -x "$DEB" verify
           DYLIB=$(find verify -name 'VcamLite.dylib' | head -1)
-          echo "== DYLIB: $DYLIB =="
           file "$DYLIB"
-
           file "$DYLIB" | grep -q 'Mach-O' && echo "OK: Mach-O" || (echo "FATAL: not Mach-O" && exit 1)
           file "$DYLIB" | grep -q 'arm64' && echo "OK: arm64 present"
           if file "$DYLIB" | grep -q 'arm64e'; then
@@ -180,8 +172,6 @@ jobs:
             echo "WARN: arm64e not detected by file"
           fi
           if command -v lipo >/dev/null 2>&1; then lipo -info "$DYLIB"; fi
-
-          echo "== undefined private syms (应为空) =="
           nm -u "$DYLIB" 2>/dev/null | grep -i 'VTPixelRotation' || echo "(none, dlsym at runtime)"
 
       - name: Upload
