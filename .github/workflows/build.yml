@@ -14,7 +14,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # ── 1. 修文件权限 + CRLF 检查 ──
       - name: Fix exec bits
         run: |
           find . -name 'postinst' -o -name 'preinst' -o -name 'postrm' | xargs -r chmod +x
@@ -22,17 +21,14 @@ jobs:
           find . \( -name '*.m' -o -name '*.h' -o -name 'Makefile' -o -name 'control' -o -name '*.plist' \) \
             -exec file {} \; | grep -i crlf && echo "WARN: CRLF found" || echo "OK: no CRLF"
 
-      # ── 2. 系统依赖：必需包硬装，可选包缺则跳过 ──
       - name: Install Linux deps
         run: |
           sudo apt-get update
-          # 必需包
           sudo apt-get install -y \
             build-essential clang lld cmake ninja-build \
             libssl-dev libplist-dev libcrypto++-dev libpng-dev zlib1g-dev \
             libtinfo-dev libncurses-dev xz-utils dpkg fakeroot \
             git curl pkg-config libxml2-dev libbz2-dev libbsd-dev
-          # 可选包（不存在也不中断）
           for p in libdispatch-dev libblocksruntime-dev libkqueue-dev; do
             if sudo apt-get install -y "$p" 2>/dev/null; then
               echo "OK: installed $p"
@@ -41,7 +37,6 @@ jobs:
             fi
           done
 
-      # ── 3. ldid 源码编 ──
       - name: Build ldid from source
         run: |
           git clone --depth 1 https://github.com/ProcursusTeam/ldid.git /tmp/ldid
@@ -51,7 +46,6 @@ jobs:
           sudo install -m755 ./ldid /usr/local/bin/ldid
           echo "ldid at: $(command -v ldid)"
 
-      # ── 4. libtapi（必须在 cctools-port 之前） ──
       - name: Build libtapi
         run: |
           git clone --depth 1 https://github.com/tpoechtrager/apple-libtapi.git /tmp/libtapi
@@ -61,7 +55,6 @@ jobs:
           sudo ldconfig
           ls -la /usr/local/lib/libtapi* 2>/dev/null || true
 
-      # ── 5. BlocksRuntime（apt 优先，源码兜底 + 硬校验） ──
       - name: Ensure BlocksRuntime
         run: |
           if ! ldconfig -p | grep -q 'libBlocksRuntime.so' || \
@@ -76,10 +69,13 @@ jobs:
           fi
           echo "== BlocksRuntime check =="
           ldconfig -p | grep -i BlocksRuntime || (echo "FATAL: libBlocksRuntime.so missing" && exit 1)
-          ls /usr/include/Block.h /usr/local/include/Block.h 2>/dev/null || \
-            (echo "FATAL: Block.h missing" && exit 1)
+          # ★ 修复：ls 双路径任一不存在就非零，改用 -f 判断
+          if [ ! -f /usr/include/Block.h ] && [ ! -f /usr/local/include/Block.h ]; then
+            echo "FATAL: Block.h missing"
+            exit 1
+          fi
+          echo "OK: Block.h found"
 
-      # ── 6. libdispatch（apt 优先，源码兜底 + 硬校验） ──
       - name: Ensure libdispatch
         run: |
           if ! ldconfig -p | grep -q 'libdispatch.so' || \
@@ -98,10 +94,13 @@ jobs:
           fi
           echo "== libdispatch check =="
           ldconfig -p | grep -i 'libdispatch' || (echo "FATAL: libdispatch.so missing" && exit 1)
-          ls /usr/include/dispatch/dispatch.h /usr/local/include/dispatch/dispatch.h 2>/dev/null || \
-            (echo "FATAL: dispatch.h missing" && exit 1)
+          # ★ 修复：同上，-f 判断
+          if [ ! -f /usr/include/dispatch/dispatch.h ] && [ ! -f /usr/local/include/dispatch/dispatch.h ]; then
+            echo "FATAL: dispatch.h missing"
+            exit 1
+          fi
+          echo "OK: dispatch.h found"
 
-      # ── 7. cctools-port（依赖已齐） ──
       - name: Build cctools-port
         run: |
           git clone --depth 1 https://github.com/tpoechtrager/cctools-port.git /tmp/cctools
@@ -120,7 +119,6 @@ jobs:
             exit 1
           fi
 
-      # ── 8. Theos + SDK ──
       - name: Setup Theos
         run: |
           git clone --recursive --depth 1 https://github.com/theos/theos.git $THEOS
@@ -133,7 +131,6 @@ jobs:
           echo "== SDKs =="
           ls $THEOS/sdks
 
-      # ── 9. 构建 ──
       - name: Build
         run: |
           set -e
@@ -154,7 +151,6 @@ jobs:
           make clean || true
           make package FINALPACKAGE=1 DEBUG=0
 
-      # ── 10. 产物验证 ──
       - name: Verify artifacts
         run: |
           set -e
@@ -182,7 +178,6 @@ jobs:
           echo "== undefined private syms (应为空) =="
           nm -u "$DYLIB" 2>/dev/null | grep -i 'VTPixelRotation' || echo "(none, dlsym at runtime)"
 
-      # ── 11. 上传 ──
       - name: Upload
         uses: actions/upload-artifact@v4
         with:
