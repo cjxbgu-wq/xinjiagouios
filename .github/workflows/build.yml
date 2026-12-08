@@ -18,7 +18,7 @@ jobs:
         run: |
           find . -name 'postinst' -o -name 'preinst' -o -name 'postrm' | xargs -r chmod +x
 
-      # ★ 修正 1：去掉 libtinfo5、ldid，改用 libtinfo-dev
+      # ★ 修正：加 libblocksruntime-dev
       - name: Install Linux deps
         run: |
           sudo apt-get update
@@ -26,9 +26,18 @@ jobs:
             build-essential clang lld cmake ninja-build \
             libssl-dev libplist-dev libcrypto++-dev libpng-dev zlib1g-dev \
             libtinfo-dev libncurses-dev xz-utils dpkg fakeroot \
-            git curl pkg-config libxml2-dev libbz2-dev
+            git curl pkg-config libxml2-dev libbz2-dev \
+            libblocksruntime-dev libdispatch-dev 2>/dev/null || \
+          sudo apt-get install -y \
+            build-essential clang lld cmake ninja-build \
+            libssl-dev libplist-dev libcrypto++-dev libpng-dev zlib1g-dev \
+            libtinfo-dev libncurses-dev xz-utils dpkg fakeroot \
+            git curl pkg-config libxml2-dev libbz2-dev \
+            libblocksruntime-dev
+          # 验证
+          ldconfig -p | grep -i BlocksRuntime || echo "WARN: BlocksRuntime .so missing"
 
-      # ★ 修正 2：ldid 从源码编（Ubuntu 仓库没有这个包）
+      # ★ 修正：ldid 源码编（Ubuntu 仓库不收录）
       - name: Build ldid from source
         run: |
           git clone --depth 1 https://github.com/ProcursusTeam/ldid.git /tmp/ldid
@@ -36,24 +45,40 @@ jobs:
           git submodule update --init --recursive
           make -j$(nproc)
           sudo install -m755 ./ldid /usr/local/bin/ldid
-          ldid -v 2>&1 | head -1 || echo "ldid installed (no -v support)"
 
-      - name: Build cctools-port (Apple ld + nm + strip on Linux)
+      # ★ 修正：libtapi 必须在 cctools-port 之前
+      - name: Build libtapi (before cctools-port)
+        run: |
+          git clone --depth 1 https://github.com/tpoechtrager/apple-libtapi.git /tmp/libtapi
+          cd /tmp/libtapi
+          ./build.sh
+          sudo ./install.sh
+          # 验证
+          ls -la /usr/local/lib/libtapi* 2>/dev/null || true
+
+      # ★ 修正：如果 apt 没 blocksruntime，源码编译兜底
+      - name: Ensure BlocksRuntime (fallback)
+        run: |
+          if ! ldconfig -p | grep -q 'libBlocksRuntime.so'; then
+            echo "BlocksRuntime missing, building from source..."
+            git clone --depth 1 https://github.com/mackyle/blocksruntime.git /tmp/blocksruntime
+            cd /tmp/blocksruntime
+            ./configure --prefix=/usr/local
+            make -j$(nproc)
+            sudo make install
+            sudo ldconfig
+          fi
+          ldconfig -p | grep -i BlocksRuntime
+
+      - name: Build cctools-port
         run: |
           git clone --depth 1 https://github.com/tpoechtrager/cctools-port.git /tmp/cctools
           cd /tmp/cctools/cctools
           ./configure --prefix=/usr/local --target=arm64-apple-darwin
           make -j$(nproc)
           sudo make install
-          arm64-apple-darwin-ld -v
-          arm64-apple-darwin-strip -V 2>&1 | head -1
-
-      - name: Build libtapi (Apple TBD 支持)
-        run: |
-          git clone --depth 1 https://github.com/tpoechtrager/apple-libtapi.git /tmp/libtapi
-          cd /tmp/libtapi
-          ./build.sh
-          sudo ./install.sh
+          # 看实际生成的前缀
+          ls /usr/local/bin | grep -E 'darwin' | head -20
 
       - name: Setup Theos
         run: |
@@ -69,8 +94,14 @@ jobs:
           export PATH=$THEOS/bin:/usr/local/bin:$PATH
           export CC=clang
           export CXX=clang++
-          export LD=arm64-apple-darwin-ld
-          export STRIP=arm64-apple-darwin-strip
+          # 前缀可能是 aarch64-apple-darwin 或 arm64-apple-darwin，两个都试
+          if command -v arm64-apple-darwin-ld >/dev/null 2>&1; then
+            export LD=arm64-apple-darwin-ld
+            export STRIP=arm64-apple-darwin-strip
+          elif command -v aarch64-apple-darwin-ld >/dev/null 2>&1; then
+            export LD=aarch64-apple-darwin-ld
+            export STRIP=aarch64-apple-darwin-strip
+          fi
           make clean || true
           make package FINALPACKAGE=1 DEBUG=0
 
