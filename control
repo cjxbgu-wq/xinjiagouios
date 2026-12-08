@@ -1,0 +1,9 @@
+Package: com.vlite.vcamlite
+Name: VcamLite
+Version: 2.4.0
+Architecture: iphoneos-arm64
+Description: Camera pipeline replacement kernel (iOS 18–26)
+Maintainer: vlite
+Author: vlite
+Section: Tweaks
+Depends: mobilesubstrate
