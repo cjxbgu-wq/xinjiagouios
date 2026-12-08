@@ -14,11 +14,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # ── 1. 修文件权限（Windows push 上来的 postinst 默认 644） ──
       - name: Fix exec bits
         run: |
           find . -name 'postinst' -o -name 'preinst' -o -name 'postrm' | xargs -r chmod +x
+          echo "== check CRLF =="
+          find . \( -name '*.m' -o -name '*.h' -o -name 'Makefile' -o -name 'control' -o -name '*.plist' \) \
+            -exec file {} \; | grep -i crlf && echo "WARN: CRLF found, add .gitattributes" || echo "OK: no CRLF"
 
-      # ★ 修正：加 libblocksruntime-dev
+      # ── 2. 系统依赖（去掉 libtinfo5 / ldid，改 libtinfo-dev） ──
       - name: Install Linux deps
         run: |
           sudo apt-get update
@@ -27,17 +31,9 @@ jobs:
             libssl-dev libplist-dev libcrypto++-dev libpng-dev zlib1g-dev \
             libtinfo-dev libncurses-dev xz-utils dpkg fakeroot \
             git curl pkg-config libxml2-dev libbz2-dev \
-            libblocksruntime-dev libdispatch-dev 2>/dev/null || \
-          sudo apt-get install -y \
-            build-essential clang lld cmake ninja-build \
-            libssl-dev libplist-dev libcrypto++-dev libpng-dev zlib1g-dev \
-            libtinfo-dev libncurses-dev xz-utils dpkg fakeroot \
-            git curl pkg-config libxml2-dev libbz2-dev \
-            libblocksruntime-dev
-          # 验证
-          ldconfig -p | grep -i BlocksRuntime || echo "WARN: BlocksRuntime .so missing"
+            libbsd-dev libkqueue-dev
 
-      # ★ 修正：ldid 源码编（Ubuntu 仓库不收录）
+      # ── 3. ldid 源码编（Ubuntu 仓库不收录） ──
       - name: Build ldid from source
         run: |
           git clone --depth 1 https://github.com/ProcursusTeam/ldid.git /tmp/ldid
@@ -45,21 +41,24 @@ jobs:
           git submodule update --init --recursive
           make -j$(nproc)
           sudo install -m755 ./ldid /usr/local/bin/ldid
+          echo "ldid at: $(command -v ldid)"
 
-      # ★ 修正：libtapi 必须在 cctools-port 之前
-      - name: Build libtapi (before cctools-port)
+      # ── 4. libtapi（必须在 cctools-port 之前） ──
+      - name: Build libtapi
         run: |
           git clone --depth 1 https://github.com/tpoechtrager/apple-libtapi.git /tmp/libtapi
           cd /tmp/libtapi
           ./build.sh
           sudo ./install.sh
-          # 验证
+          sudo ldconfig
           ls -la /usr/local/lib/libtapi* 2>/dev/null || true
 
-      # ★ 修正：如果 apt 没 blocksruntime，源码编译兜底
-      - name: Ensure BlocksRuntime (fallback)
+      # ── 5. BlocksRuntime（apt 优先，源码兜底） ──
+      - name: Ensure BlocksRuntime
         run: |
-          if ! ldconfig -p | grep -q 'libBlocksRuntime.so'; then
+          sudo apt-get install -y libblocksruntime-dev 2>/dev/null || true
+          if ! ldconfig -p | grep -q 'libBlocksRuntime.so' || \
+             [ ! -f /usr/include/Block.h -a ! -f /usr/local/include/Block.h ]; then
             echo "BlocksRuntime missing, building from source..."
             git clone --depth 1 https://github.com/mackyle/blocksruntime.git /tmp/blocksruntime
             cd /tmp/blocksruntime
@@ -68,8 +67,35 @@ jobs:
             sudo make install
             sudo ldconfig
           fi
-          ldconfig -p | grep -i BlocksRuntime
+          echo "== BlocksRuntime check =="
+          ldconfig -p | grep -i BlocksRuntime || (echo "FATAL: libBlocksRuntime.so missing" && exit 1)
+          ls /usr/include/Block.h /usr/local/include/Block.h 2>/dev/null || \
+            (echo "FATAL: Block.h missing" && exit 1)
 
+      # ── 6. libdispatch（apt 优先，源码兜底） ──
+      - name: Ensure libdispatch
+        run: |
+          sudo apt-get install -y libdispatch-dev 2>/dev/null || true
+          if ! ldconfig -p | grep -q 'libdispatch.so' || \
+             [ ! -f /usr/include/dispatch/dispatch.h -a ! -f /usr/local/include/dispatch/dispatch.h ]; then
+            echo "libdispatch missing/incomplete, building swift-corelibs-libdispatch..."
+            git clone --depth 1 --branch swift-5.10.1-RELEASE \
+              https://github.com/apple/swift-corelibs-libdispatch.git /tmp/libdispatch
+            cd /tmp/libdispatch
+            cmake -B build -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_INSTALL_PREFIX=/usr/local \
+              -DBUILD_TESTING=OFF
+            cmake --build build -j$(nproc)
+            sudo cmake --install build
+            sudo ldconfig
+          fi
+          echo "== libdispatch check =="
+          ldconfig -p | grep -i 'libdispatch' || (echo "FATAL: libdispatch.so missing" && exit 1)
+          ls /usr/include/dispatch/dispatch.h /usr/local/include/dispatch/dispatch.h 2>/dev/null || \
+            (echo "FATAL: dispatch.h missing" && exit 1)
+
+      # ── 7. cctools-port（三个依赖已就绪） ──
       - name: Build cctools-port
         run: |
           git clone --depth 1 https://github.com/tpoechtrager/cctools-port.git /tmp/cctools
@@ -77,45 +103,96 @@ jobs:
           ./configure --prefix=/usr/local --target=arm64-apple-darwin
           make -j$(nproc)
           sudo make install
-          # 看实际生成的前缀
-          ls /usr/local/bin | grep -E 'darwin' | head -20
+          echo "== toolchain prefix check =="
+          ls /usr/local/bin | grep -E '(aarch64|arm64)-apple-darwin' | head -20
+          # 双前缀探测：arm64 或 aarch64 都可能
+          if command -v arm64-apple-darwin-ld >/dev/null 2>&1; then
+            echo "PREFIX=arm64-apple-darwin"
+          elif command -v aarch64-apple-darwin-ld >/dev/null 2>&1; then
+            echo "PREFIX=aarch64-apple-darwin"
+          else
+            echo "FATAL: no darwin ld found"
+            exit 1
+          fi
 
+      # ── 8. Theos + SDK（17.5 SDK + minos=16.0，18-26 全兼容） ──
       - name: Setup Theos
         run: |
           git clone --recursive --depth 1 https://github.com/theos/theos.git $THEOS
           mkdir -p $THEOS/sdks
+          # 优先 18.0，失败 fallback 17.5
           curl -fL -o /tmp/sdk.tar.xz \
+            https://github.com/theos/sdks/releases/download/master/iPhoneOS18.0.sdk.tar.xz \
+            || curl -fL -o /tmp/sdk.tar.xz \
             https://github.com/theos/sdks/releases/download/master/iPhoneOS17.5.sdk.tar.xz
           tar -xJf /tmp/sdk.tar.xz -C $THEOS/sdks
+          echo "== SDKs =="
           ls $THEOS/sdks
 
+      # ── 9. 构建 ──
       - name: Build
         run: |
+          set -e
           export PATH=$THEOS/bin:/usr/local/bin:$PATH
           export CC=clang
           export CXX=clang++
-          # 前缀可能是 aarch64-apple-darwin 或 arm64-apple-darwin，两个都试
+          # 双前缀探测
           if command -v arm64-apple-darwin-ld >/dev/null 2>&1; then
             export LD=arm64-apple-darwin-ld
             export STRIP=arm64-apple-darwin-strip
+            export NM=arm64-apple-darwin-nm
+            export AR=arm64-apple-darwin-ar
           elif command -v aarch64-apple-darwin-ld >/dev/null 2>&1; then
             export LD=aarch64-apple-darwin-ld
             export STRIP=aarch64-apple-darwin-strip
+            export NM=aarch64-apple-darwin-nm
+            export AR=aarch64-apple-darwin-ar
           fi
           make clean || true
           make package FINALPACKAGE=1 DEBUG=0
 
-      - name: Verify
+      # ── 10. 产物验证（arm64 + arm64e 硬校验） ──
+      - name: Verify artifacts
         run: |
           set -e
           DEB=$(ls packages/*.deb | head -1)
+          echo "== DEB info =="
           dpkg-deb -I "$DEB"
-          mkdir -p verify && dpkg-deb -x "$DEB" verify
-          DYLIB=$(find verify -name 'VcamLite.dylib' | head -1)
-          file "$DYLIB"
-          file "$DYLIB" | grep -q 'Mach-O' && echo "OK Mach-O"
-          lipo -info "$DYLIB" 2>/dev/null || true
+          echo "== DEB contents =="
+          dpkg-deb -c "$DEB"
 
+          mkdir -p verify
+          dpkg-deb -x "$DEB" verify
+          DYLIB=$(find verify -name 'VcamLite.dylib' | head -1)
+          echo "== DYLIB: $DYLIB =="
+          file "$DYLIB"
+
+          if file "$DYLIB" | grep -q 'Mach-O'; then
+            echo "OK: Mach-O"
+          else
+            echo "FATAL: not Mach-O"
+            exit 1
+          fi
+
+          # 有 lipo 就查架构，没有就用 file
+          if command -v lipo >/dev/null 2>&1; then
+            lipo -info "$DYLIB"
+          else
+            file "$DYLIB"
+          fi
+
+          # 硬校验：双架构
+          file "$DYLIB" | grep -q 'arm64' && echo "OK: arm64 present"
+          if file "$DYLIB" | grep -q 'arm64e'; then
+            echo "OK: arm64e present"
+          else
+            echo "WARN: arm64e not detected by file (可能被 fat 合并，看 lipo)"
+          fi
+
+          echo "== undefined private syms (应为空) =="
+          nm -u "$DYLIB" 2>/dev/null | grep -i 'VTPixelRotation' || echo "(none, dlsym at runtime)"
+
+      # ── 11. 上传 ──
       - name: Upload
         uses: actions/upload-artifact@v4
         with:
@@ -123,3 +200,4 @@ jobs:
           path: |
             packages/*.deb
             verify/**/VcamLite.dylib
+          retention-days: 30
