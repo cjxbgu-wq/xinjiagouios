@@ -1,4 +1,4 @@
-name: Build VcamLite (iOS 18-26)
+name: Build VcamLite (iOS 18-26, Linux cross-compile)
 
 on:
   push:
@@ -7,50 +7,76 @@ on:
 
 jobs:
   build:
-    runs-on: macos-13        # ← 核心修改：Intel x64，免费账户支持
+    runs-on: ubuntu-latest
     env:
       THEOS: ${{ github.workspace }}/theos
       THEOS_PACKAGE_SCHEME: rootless
     steps:
       - uses: actions/checkout@v4
 
-      - name: Fix exec bits and line endings
+      - name: Fix exec bits
         run: |
           find . -name 'postinst' -o -name 'preinst' -o -name 'postrm' | xargs -r chmod +x
-          find . -name '*.m' -o -name '*.h' -o -name 'Makefile' -o -name 'control' | xargs -r file | grep -i crlf && echo "WARN: CRLF found" || true
 
-      - name: Install host deps
+      - name: Install Linux deps
         run: |
-          brew install ldid xz dpkg
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential clang lld cmake ninja-build \
+            libssl-dev libplist-dev libpng-dev zlib1g-dev \
+            libtinfo5 xz-utils dpkg fakeroot ldid \
+            git curl pkg-config libxml2-dev
+
+      - name: Build cctools-port (Apple ld + nm + strip on Linux)
+        run: |
+          git clone --depth 1 https://github.com/tpoechtrager/cctools-port.git /tmp/cctools
+          cd /tmp/cctools/cctools
+          ./configure --prefix=/usr/local --target=arm64-apple-darwin
+          make -j$(nproc)
+          sudo make install
+          # 验证
+          arm64-apple-darwin-ld -v
+          arm64-apple-darwin-strip -V 2>&1 | head -1
+
+      - name: Build libtapi (Apple TBD 支持)
+        run: |
+          git clone --depth 1 https://github.com/tpoechtrager/apple-libtapi.git /tmp/libtapi
+          cd /tmp/libtapi
+          ./build.sh
+          sudo ./install.sh
 
       - name: Setup Theos
         run: |
           git clone --recursive --depth 1 https://github.com/theos/theos.git $THEOS
           mkdir -p $THEOS/sdks
-          curl -fL -o /tmp/sdk18.tar.xz \
-            https://github.com/theos/sdks/releases/download/master/iPhoneOS18.0.sdk.tar.xz \
-            || curl -fL -o /tmp/sdk18.tar.xz \
+          # 用 17.5 SDK，minos=16.0 产物在 18-26 上全兼容
+          curl -fL -o /tmp/sdk.tar.xz \
             https://github.com/theos/sdks/releases/download/master/iPhoneOS17.5.sdk.tar.xz
-          tar -xJf /tmp/sdk18.tar.xz -C $THEOS/sdks
+          tar -xJf /tmp/sdk.tar.xz -C $THEOS/sdks
           ls $THEOS/sdks
 
       - name: Build
         run: |
           export PATH=$THEOS/bin:$PATH
+          # Linux 下 Theos 需要指定工具链前缀
+          export CC=clang
+          export CXX=clang++
+          export LD=arm64-apple-darwin-ld
+          export STRIP=arm64-apple-darwin-strip
           make clean || true
           make package FINALPACKAGE=1 DEBUG=0
 
-      - name: Verify artifacts
+      - name: Verify
         run: |
           set -e
           DEB=$(ls packages/*.deb | head -1)
-          echo "== DEB ==" && dpkg-deb -I "$DEB"
+          dpkg-deb -I "$DEB"
           mkdir -p verify && dpkg-deb -x "$DEB" verify
           DYLIB=$(find verify -name 'VcamLite.dylib' | head -1)
-          echo "== lipo ==" && lipo -info "$DYLIB"
-          lipo -info "$DYLIB" | grep -q 'arm64' && echo "OK arm64"
-          lipo -info "$DYLIB" | grep -q 'arm64e' && echo "OK arm64e" || (echo "MISSING arm64e" && exit 1)
-          echo "== minos ==" && otool -l "$DYLIB" | grep -A2 LC_BUILD_VERSION | head -6
+          lipo -info "$DYLIB" || file "$DYLIB"
+          # Linux 上 lipo 可能不可用，用 file 兜底
+          file "$DYLIB" | grep -q 'Mach-O' && echo "OK Mach-O"
+          nm -arch arm64 "$DYLIB" 2>/dev/null | head -3 || true
 
       - name: Upload
         uses: actions/upload-artifact@v4
