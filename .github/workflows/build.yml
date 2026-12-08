@@ -1,0 +1,61 @@
+name: Build VcamLite (iOS 18–26)
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14        # Xcode 15.4 自带 iPhoneOS 17.5，Theos 会用它自带的 SDK
+    env:
+      THEOS: ${{ github.workspace }}/theos
+      THEOS_PACKAGE_SCHEME: rootless   # Dopamine 3.x 在 26 上是 rootless
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install host deps
+        run: |
+          brew install ldid xz dpkg
+
+      - name: Setup Theos
+        run: |
+          git clone --recursive --depth 1 https://github.com/theos/theos.git $THEOS
+          mkdir -p $THEOS/sdks
+          # 拉 18.0 SDK；若仓库无 18.0 则 fallback 17.5
+          curl -fL -o /tmp/sdk18.tar.xz \
+            https://github.com/theos/sdks/releases/download/master/iPhoneOS18.0.sdk.tar.xz \
+            || curl -fL -o /tmp/sdk18.tar.xz \
+            https://github.com/theos/sdks/releases/download/master/iPhoneOS17.5.sdk.tar.xz
+          tar -xJf /tmp/sdk18.tar.xz -C $THEOS/sdks
+          ls $THEOS/sdks
+
+      - name: Build
+        run: |
+          export PATH=$THEOS/bin:$PATH
+          make clean || true
+          make package FINALPACKAGE=1 DEBUG=0
+
+      - name: Verify artifacts
+        run: |
+          set -e
+          DEB=$(ls packages/*.deb | head -1)
+          echo "== DEB ==" && dpkg-deb -I "$DEB"
+          # 解包验证 dylib
+          mkdir -p verify && dpkg-deb -x "$DEB" verify
+          DYLIB=$(find verify -name 'VcamLite.dylib' | head -1)
+          echo "== lipo ==" && lipo -info "$DYLIB"
+          echo "== minos ==" && otool -l "$DYLIB" | grep -A2 LC_BUILD_VERSION | head -6
+          echo "== undefined private syms (应为空) ==" && nm -u "$DYLIB" | grep -i 'VTPixelRotation' || echo "(none, dlsym at runtime)"
+          echo "== codesign ==" && (codesign -dv "$DYLIB" 2>&1 || true)
+          # 硬校验：必须含 arm64 和 arm64e
+          lipo -info "$DYLIB" | grep -q 'arm64' && echo "OK arm64"
+          lipo -info "$DYLIB" | grep -q 'arm64e' && echo "OK arm64e" || (echo "MISSING arm64e" && exit 1)
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: VcamLite-2.4.0
+          path: |
+            packages/*.deb
+            verify/**/VcamLite.dylib
