@@ -36,6 +36,7 @@ jobs:
               echo "SKIP: $p not in repo (source fallback later)"
             fi
           done
+          clang --version | head -1
 
       - name: Build ldid from source
         run: |
@@ -62,14 +63,13 @@ jobs:
             echo "BlocksRuntime missing, building from source..."
             git clone --depth 1 https://github.com/mackyle/blocksruntime.git /tmp/blocksruntime
             cd /tmp/blocksruntime
-            ./configure --prefix=/usr/local
+            ./configure --prefix=/usr/local CC=$(which clang)
             make -j$(nproc)
             sudo make install
             sudo ldconfig
           fi
           echo "== BlocksRuntime check =="
           ldconfig -p | grep -i BlocksRuntime || (echo "FATAL: libBlocksRuntime.so missing" && exit 1)
-          # ★ 修复：ls 双路径任一不存在就非零，改用 -f 判断
           if [ ! -f /usr/include/Block.h ] && [ ! -f /usr/local/include/Block.h ]; then
             echo "FATAL: Block.h missing"
             exit 1
@@ -81,10 +81,15 @@ jobs:
           if ! ldconfig -p | grep -q 'libdispatch.so' || \
              { [ ! -f /usr/include/dispatch/dispatch.h ] && [ ! -f /usr/local/include/dispatch/dispatch.h ]; }; then
             echo "libdispatch missing/incomplete, building swift-corelibs-libdispatch..."
+            which clang || (echo "FATAL: clang missing" && exit 1)
+            clang --version | head -1
             git clone --depth 1 --branch swift-5.10.1-RELEASE \
               https://github.com/apple/swift-corelibs-libdispatch.git /tmp/libdispatch
             cd /tmp/libdispatch
+            # ★ 关键：显式指定 Clang，否则 CMake 默认选 GCC
             cmake -B build -G Ninja \
+              -DCMAKE_C_COMPILER=$(which clang) \
+              -DCMAKE_CXX_COMPILER=$(which clang++) \
               -DCMAKE_BUILD_TYPE=Release \
               -DCMAKE_INSTALL_PREFIX=/usr/local \
               -DBUILD_TESTING=OFF
@@ -94,7 +99,6 @@ jobs:
           fi
           echo "== libdispatch check =="
           ldconfig -p | grep -i 'libdispatch' || (echo "FATAL: libdispatch.so missing" && exit 1)
-          # ★ 修复：同上，-f 判断
           if [ ! -f /usr/include/dispatch/dispatch.h ] && [ ! -f /usr/local/include/dispatch/dispatch.h ]; then
             echo "FATAL: dispatch.h missing"
             exit 1
