@@ -86,10 +86,12 @@ jobs:
             git clone --depth 1 --branch swift-5.10.1-RELEASE \
               https://github.com/apple/swift-corelibs-libdispatch.git /tmp/libdispatch
             cd /tmp/libdispatch
-            # ★ 关键：显式指定 Clang，否则 CMake 默认选 GCC
+            # ★ 关键：显式 Clang + 关掉新 Clang 引入的 cast-function-type 系列 -Werror
             cmake -B build -G Ninja \
               -DCMAKE_C_COMPILER=$(which clang) \
               -DCMAKE_CXX_COMPILER=$(which clang++) \
+              -DCMAKE_C_FLAGS="-Wno-error=cast-function-type-mismatch -Wno-error=cast-function-type-strict -Wno-error" \
+              -DCMAKE_CXX_FLAGS="-Wno-error=cast-function-type-mismatch -Wno-error=cast-function-type-strict -Wno-error" \
               -DCMAKE_BUILD_TYPE=Release \
               -DCMAKE_INSTALL_PREFIX=/usr/local \
               -DBUILD_TESTING=OFF
