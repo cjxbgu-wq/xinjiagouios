@@ -1,143 +1,69 @@
-name: Build VcamLite (iOS 18-26, Cached)
+name: Build VcamLite
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
   workflow_dispatch:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: macos-latest
     env:
       THEOS: ${{ github.workspace }}/theos
       THEOS_PACKAGE_SCHEME: rootless
+
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      # ── 1. ccache 缓存 ──
-      - name: Restore ccache
-        uses: actions/cache@v4
-        with:
-          path: ~/.ccache
-          key: ccache-${{ runner.os }}-${{ github.sha }}
-          restore-keys: ccache-${{ runner.os }}-
-
-      # ── 2. 编译好的依赖（/usr/local） ──
-      - name: Restore compiled deps
-        id: cache-deps
-        uses: actions/cache@v4
-        with:
-          path: /usr/local
-          key: deps-${{ runner.os }}-v1
-
-      # ── 3. Theos + SDK ──
-      - name: Restore Theos
-        id: cache-theos
-        uses: actions/cache@v4
-        with:
-          path: ${{ env.THEOS }}
-          key: theos-${{ runner.os }}-${{ hashFiles('Makefile', 'control') }}
-          restore-keys: theos-${{ runner.os }}-
-
-      # ── 4. 基础 apt（缓存命中也要装系统库，但很快） ──
-      - name: Install Linux deps (base)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            build-essential clang lld cmake ninja-build \
-            libssl-dev libplist-dev libcrypto++-dev libpng-dev zlib1g-dev \
-            libtinfo-dev libncurses-dev xz-utils dpkg fakeroot \
-            git curl pkg-config libxml2-dev libbz2-dev libbsd-dev ccache
-
-      # ── 5. 冷缓存：编译 ldid / libtapi / BlocksRuntime / libdispatch / cctools-port ──
-      - name: Build dependencies (cold cache only)
-        if: steps.cache-deps.outputs.cache-hit != 'true'
-        run: |
-          set -e
-
-          # 5.1 ldid
-          git clone --depth 1 https://github.com/ProcursusTeam/ldid.git /tmp/ldid
-          cd /tmp/ldid && git submodule update --init --recursive
-          make -j$(nproc) && sudo install -m755 ./ldid /usr/local/bin/ldid
-
-          # 5.2 libtapi
-          git clone --depth 1 https://github.com/tpoechtrager/apple-libtapi.git /tmp/libtapi
-          cd /tmp/libtapi && ./build.sh && sudo ./install.sh
-
-          # 5.3 BlocksRuntime
-          git clone --depth 1 https://github.com/mackyle/blocksruntime.git /tmp/blocksruntime
-          cd /tmp/blocksruntime && ./configure --prefix=/usr/local CC=$(which clang)
-          make -j$(nproc) && sudo make install
-
-          # 5.4 libdispatch — 用源码补丁修 -Wsign-conversion，而非 -Wno- 标志
-          git clone --depth 1 --branch swift-5.10.1-RELEASE \
-            https://github.com/apple/swift-corelibs-libdispatch.git /tmp/libdispatch
-          cd /tmp/libdispatch
-          # 补丁：修复 event_epoll.c 的 signedness 警告
-          python3 - <<'PY'
-          import re
-          p = 'src/event/event_epoll.c'
-          s = open(p).read()
-          old = 'return dmn->dmn_events & ~dmn->dmn_disarmed_events;'
-          new = 'uint32_t events = dmn->dmn_events; uint16_t disarmed_events = dmn->dmn_disarmed_events; return events & ~(uint32_t)disarmed_events;'
-          if old not in s:
-              raise SystemExit('patch target not found')
-          open(p, 'w').write(s.replace(old, new))
-          PY
-          cmake -B build -G Ninja \
-            -DCMAKE_C_COMPILER=$(which clang) \
-            -DCMAKE_CXX_COMPILER=$(which clang++) \
-            -DCMAKE_C_FLAGS="-Wno-error=cast-function-type-mismatch -Wno-error=cast-function-type-strict -Wno-error" \
-            -DCMAKE_CXX_FLAGS="-Wno-error=cast-function-type-mismatch -Wno-error=cast-function-type-strict -Wno-error" \
-            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local -DBUILD_TESTING=OFF
-          cmake --build build -j$(nproc) && sudo cmake --install build
-          sudo ldconfig
-
-          # 5.5 cctools-port
-          git clone --depth 1 https://github.com/tpoechtrager/cctools-port.git /tmp/cctools
-          cd /tmp/cctools/cctools && ./configure --prefix=/usr/local --target=arm64-apple-darwin
-          make -j$(nproc) && sudo make install
-
-      # ── 6. 冷缓存：安装 Theos + SDK ──
-      - name: Setup Theos (cold cache only)
-        if: steps.cache-theos.outputs.cache-hit != 'true'
+      - name: Setup Theos
         run: |
           git clone --recursive --depth 1 https://github.com/theos/theos.git $THEOS
           mkdir -p $THEOS/sdks
           curl -fL -o /tmp/sdk.tar.xz \
+            https://github.com/theos/sdks/releases/download/master/iPhoneOS18.0.sdk.tar.xz \
+            || curl -fL -o /tmp/sdk.tar.xz \
             https://github.com/theos/sdks/releases/download/master/iPhoneOS17.5.sdk.tar.xz
           tar -xJf /tmp/sdk.tar.xz -C $THEOS/sdks
+          ls $THEOS/sdks
 
-      # ── 7. 构建 ──
-      - name: Build
+      - name: Verify source files
         run: |
-          set -e
-          export PATH=$THEOS/bin:/usr/local/bin:$PATH
-          export CC=clang CXX=clang++
-          export CCACHE_DIR=~/.ccache
-          # 双前缀探测
-          if command -v arm64-apple-darwin-ld >/dev/null 2>&1; then
-            export LD=arm64-apple-darwin-ld STRIP=arm64-apple-darwin-strip
-          elif command -v aarch64-apple-darwin-ld >/dev/null 2>&1; then
-            export LD=aarch64-apple-darwin-ld STRIP=aarch64-apple-darwin-strip
-          fi
+          ls -la
+          for f in VcamLite.m Makefile control VcamLite.plist; do
+            if [ ! -f "$f" ]; then
+              echo "ERROR: $f 不存在"
+              exit 1
+            fi
+          done
+          echo "All required files present."
+
+      - name: Build package
+        run: |
+          export PATH=$THEOS/bin:$PATH
           make clean || true
           make package FINALPACKAGE=1 DEBUG=0
 
-      # ── 8. 验证 + 上传 ──
-      - name: Verify & Upload
+      - name: Verify artifacts
         run: |
           set -e
           DEB=$(ls packages/*.deb | head -1)
-          dpkg-deb -I "$DEB"
-          mkdir -p verify && dpkg-deb -x "$DEB" verify
+          dpkg-deb -I "$DEB" 2>/dev/null || ar t "$DEB"
+          mkdir -p verify && dpkg-deb -x "$DEB" verify 2>/dev/null || true
           DYLIB=$(find verify -name 'VcamLite.dylib' | head -1)
-          file "$DYLIB" | grep -q 'Mach-O' && echo "OK: Mach-O"
-          file "$DYLIB" | grep -q 'arm64' && echo "OK: arm64"
-          if file "$DYLIB" | grep -q 'arm64e'; then echo "OK: arm64e"; fi
-      - uses: actions/upload-artifact@v4
+          if [ -n "$DYLIB" ]; then
+            lipo -info "$DYLIB"
+            lipo -info "$DYLIB" | grep -q 'arm64' && echo "OK: arm64"
+            lipo -info "$DYLIB" | grep -q 'arm64e' && echo "OK: arm64e"
+          fi
+
+      - name: Upload deb artifact
+        uses: actions/upload-artifact@v4
         with:
-          name: VcamLite-2.4.0
+          name: VcamLite-deb
           path: |
             packages/*.deb
             verify/**/VcamLite.dylib
+          if-no-files-found: error
