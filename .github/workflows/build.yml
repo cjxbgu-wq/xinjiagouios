@@ -18,16 +18,35 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Theos
+      - name: Install packaging tools
+        run: |
+          brew install dpkg ldid 2>/dev/null || brew install --HEAD ldid 2>/dev/null || true
+          which dpkg-deb || echo "WARN: dpkg-deb missing"
+          which ldid || echo "WARN: ldid missing (Theos bundles one)"
+
+      - name: Setup Theos + SDK from Xcode
         run: |
           git clone --recursive --depth 1 https://github.com/theos/theos.git $THEOS
           mkdir -p $THEOS/sdks
-          curl -fL -o /tmp/sdk.tar.xz \
-            https://github.com/theos/sdks/releases/download/master/iPhoneOS18.0.sdk.tar.xz \
-            || curl -fL -o /tmp/sdk.tar.xz \
-            https://github.com/theos/sdks/releases/download/master/iPhoneOS17.5.sdk.tar.xz
-          tar -xJf /tmp/sdk.tar.xz -C $THEOS/sdks
-          ls $THEOS/sdks
+
+          # ★ 直接使用 Xcode 自带的 iPhoneOS SDK，不再从 theos/sdks 下载
+          SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
+          SDK_VERSION=$(xcrun --sdk iphoneos --show-sdk-version)
+          echo "Xcode iPhoneOS SDK: $SDK_VERSION"
+          echo "Path: $SDK_PATH"
+          test -d "$SDK_PATH" || (echo "FATAL: SDK not found" && exit 1)
+
+          # 符号链接到 Theos sdks 目录
+          ln -s "$SDK_PATH" "$THEOS/sdks/iPhoneOS${SDK_VERSION}.sdk"
+
+          echo "=== Theos SDKs ==="
+          ls -la $THEOS/sdks/
+          echo "=== SDK sanity check ==="
+          ls $THEOS/sdks/iPhoneOS${SDK_VERSION}.sdk/System/Library/Frameworks | head -5
+          test -f $THEOS/sdks/iPhoneOS${SDK_VERSION}.sdk/usr/lib/libSystem.tbd \
+            && echo "OK: libSystem.tbd present" \
+            || echo "WARN: libSystem.tbd missing"
+          xcodebuild -showsdks 2>/dev/null | head -20 || true
 
       - name: Verify source files
         run: |
@@ -42,7 +61,10 @@ jobs:
 
       - name: Build package
         run: |
-          export PATH=$THEOS/bin:$PATH
+          export PATH=$THEOS/bin:/usr/local/bin:$PATH
+          # 双保险：SYSROOT 也指向 Xcode SDK
+          export SYSROOT=$(xcrun --sdk iphoneos --show-sdk-path)
+          echo "Using SYSROOT: $SYSROOT"
           make clean || true
           make package FINALPACKAGE=1 DEBUG=0
 
@@ -50,14 +72,14 @@ jobs:
         run: |
           set -e
           DEB=$(ls packages/*.deb | head -1)
-          dpkg-deb -I "$DEB" 2>/dev/null || ar t "$DEB"
-          mkdir -p verify && dpkg-deb -x "$DEB" verify 2>/dev/null || true
+          echo "== DEB =="
+          dpkg-deb -I "$DEB"
+          mkdir -p verify && dpkg-deb -x "$DEB" verify
           DYLIB=$(find verify -name 'VcamLite.dylib' | head -1)
-          if [ -n "$DYLIB" ]; then
-            lipo -info "$DYLIB"
-            lipo -info "$DYLIB" | grep -q 'arm64' && echo "OK: arm64"
-            lipo -info "$DYLIB" | grep -q 'arm64e' && echo "OK: arm64e"
-          fi
+          echo "== DYLIB =="
+          lipo -info "$DYLIB"
+          lipo -info "$DYLIB" | grep -q 'arm64' && echo "OK: arm64"
+          lipo -info "$DYLIB" | grep -q 'arm64e' && echo "OK: arm64e" || echo "WARN: arm64e missing"
 
       - name: Upload deb artifact
         uses: actions/upload-artifact@v4
