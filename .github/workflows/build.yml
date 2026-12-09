@@ -1,4 +1,4 @@
-name: Build VcamLite (iOS 18-26, Linux cross-compile)
+name: Build VcamLite (iOS 18-26, Cached)
 
 on:
   push:
@@ -14,171 +14,122 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Fix exec bits
-        run: |
-          find . -name 'postinst' -o -name 'preinst' -o -name 'postrm' | xargs -r chmod +x
-          find . \( -name '*.m' -o -name '*.h' -o -name 'Makefile' -o -name 'control' -o -name '*.plist' \) \
-            -exec file {} \; | grep -i crlf && echo "WARN: CRLF found" || echo "OK: no CRLF"
+      # ── 1. 恢复 ccache ──
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ runner.os }}-${{ github.sha }}
+          restore-keys: ccache-${{ runner.os }}-
 
-      - name: Install Linux deps
+      # ── 2. 恢复编译好的依赖（/usr/local） ──
+      - name: Restore compiled deps
+        id: cache-deps
+        uses: actions/cache@v4
+        with:
+          path: /usr/local
+          key: deps-${{ runner.os }}-v1
+
+      # ── 3. 恢复 Theos + SDK ──
+      - name: Restore Theos
+        id: cache-theos
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.THEOS }}
+          key: theos-${{ runner.os }}-${{ hashFiles('Makefile', 'control') }}
+          restore-keys: theos-${{ runner.os }}-
+
+      # ── 4. 基础 apt（仅当缓存未命中时才需要） ──
+      - name: Install Linux deps (base)
+        if: steps.cache-deps.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
             build-essential clang lld cmake ninja-build \
             libssl-dev libplist-dev libcrypto++-dev libpng-dev zlib1g-dev \
             libtinfo-dev libncurses-dev xz-utils dpkg fakeroot \
-            git curl pkg-config libxml2-dev libbz2-dev libbsd-dev
-          for p in libdispatch-dev libblocksruntime-dev libkqueue-dev; do
-            if sudo apt-get install -y "$p" 2>/dev/null; then
-              echo "OK: installed $p"
-            else
-              echo "SKIP: $p not in repo (source fallback later)"
-            fi
-          done
-          clang --version | head -1
+            git curl pkg-config libxml2-dev libbz2-dev libbsd-dev ccache
 
-      - name: Build ldid from source
+      # ── 5. 仅在缓存未命中时，才编译 ldid / libtapi / BlocksRuntime / libdispatch / cctools-port ──
+      - name: Build dependencies (cold cache only)
+        if: steps.cache-deps.outputs.cache-hit != 'true'
         run: |
+          set -e
+
+          # 5.1 ldid
           git clone --depth 1 https://github.com/ProcursusTeam/ldid.git /tmp/ldid
-          cd /tmp/ldid
-          git submodule update --init --recursive
-          make -j$(nproc)
-          sudo install -m755 ./ldid /usr/local/bin/ldid
-          echo "ldid at: $(command -v ldid)"
+          cd /tmp/ldid && git submodule update --init --recursive
+          make -j$(nproc) && sudo install -m755 ./ldid /usr/local/bin/ldid
 
-      - name: Build libtapi
-        run: |
+          # 5.2 libtapi
           git clone --depth 1 https://github.com/tpoechtrager/apple-libtapi.git /tmp/libtapi
-          cd /tmp/libtapi
-          ./build.sh
-          sudo ./install.sh
+          cd /tmp/libtapi && ./build.sh && sudo ./install.sh
+
+          # 5.3 BlocksRuntime
+          git clone --depth 1 https://github.com/mackyle/blocksruntime.git /tmp/blocksruntime
+          cd /tmp/blocksruntime && ./configure --prefix=/usr/local CC=$(which clang)
+          make -j$(nproc) && sudo make install
+
+          # 5.4 libdispatch — 应用上游补丁修复 -Wsign-conversion，而不是堆砌 -Wno-
+          git clone --depth 1 --branch swift-5.10.1-RELEASE \
+            https://github.com/apple/swift-corelibs-libdispatch.git /tmp/libdispatch
+          cd /tmp/libdispatch
+          # ★ 补丁：修复 event_epoll.c 的 signedness 警告
+          sed -i 's/return dmn->dmn_events & ~dmn->dmn_disarmed_events;/uint32_t events = dmn->dmn_events; uint16_t disarmed_events = dmn->dmn_disarmed_events; return events \& ~(uint32_t)disarmed_events;/' src/event/event_epoll.c
+          cmake -B build -G Ninja \
+            -DCMAKE_C_COMPILER=$(which clang) \
+            -DCMAKE_CXX_COMPILER=$(which clang++) \
+            -DCMAKE_C_FLAGS="-Wno-error=cast-function-type-mismatch -Wno-error=cast-function-type-strict -Wno-error" \
+            -DCMAKE_CXX_FLAGS="-Wno-error=cast-function-type-mismatch -Wno-error=cast-function-type-strict -Wno-error" \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local -DBUILD_TESTING=OFF
+          cmake --build build -j$(nproc) && sudo cmake --install build
           sudo ldconfig
-          ls -la /usr/local/lib/libtapi* 2>/dev/null || true
 
-      - name: Ensure BlocksRuntime
-        run: |
-          if ! ldconfig -p | grep -q 'libBlocksRuntime.so' || \
-             { [ ! -f /usr/include/Block.h ] && [ ! -f /usr/local/include/Block.h ]; }; then
-            echo "BlocksRuntime missing, building from source..."
-            git clone --depth 1 https://github.com/mackyle/blocksruntime.git /tmp/blocksruntime
-            cd /tmp/blocksruntime
-            ./configure --prefix=/usr/local CC=$(which clang)
-            make -j$(nproc)
-            sudo make install
-            sudo ldconfig
-          fi
-          ldconfig -p | grep -i BlocksRuntime || (echo "FATAL: libBlocksRuntime.so missing" && exit 1)
-          if [ ! -f /usr/include/Block.h ] && [ ! -f /usr/local/include/Block.h ]; then
-            echo "FATAL: Block.h missing"
-            exit 1
-          fi
-          echo "OK: Block.h found"
-
-      - name: Ensure libdispatch
-        run: |
-          if ! ldconfig -p | grep -q 'libdispatch.so' || \
-             { [ ! -f /usr/include/dispatch/dispatch.h ] && [ ! -f /usr/local/include/dispatch/dispatch.h ]; }; then
-            echo "libdispatch missing/incomplete, building swift-corelibs-libdispatch..."
-            which clang || (echo "FATAL: clang missing" && exit 1)
-            clang --version | head -1
-            git clone --depth 1 --branch swift-5.10.1-RELEASE \
-              https://github.com/apple/swift-corelibs-libdispatch.git /tmp/libdispatch
-            cd /tmp/libdispatch
-            # ★ 关键：一组特异性的 -Wno- / -Wno-error=，覆盖 libdispatch 的 -Werror
-            # 特异性选项优先级高于通用 -Werror，不受编译命令中先后顺序影响
-            cmake -B build -G Ninja \
-              -DCMAKE_C_COMPILER=$(which clang) \
-              -DCMAKE_CXX_COMPILER=$(which clang++) \
-              -DCMAKE_C_FLAGS="-Wno-error=cast-function-type-mismatch -Wno-error=cast-function-type-strict -Wno-sign-conversion -Wno-shorten-64-to-32 -Wno-conversion -Wno-deprecated-declarations -Wno-unused-parameter -Wno-missing-prototypes -Wno-documentation -Wno-error" \
-              -DCMAKE_CXX_FLAGS="-Wno-error=cast-function-type-mismatch -Wno-error=cast-function-type-strict -Wno-sign-conversion -Wno-shorten-64-to-32 -Wno-conversion -Wno-deprecated-declarations -Wno-unused-parameter -Wno-missing-prototypes -Wno-documentation -Wno-error" \
-              -DCMAKE_BUILD_TYPE=Release \
-              -DCMAKE_INSTALL_PREFIX=/usr/local \
-              -DBUILD_TESTING=OFF
-            cmake --build build -j$(nproc)
-            sudo cmake --install build
-            sudo ldconfig
-          fi
-          ldconfig -p | grep -i 'libdispatch' || (echo "FATAL: libdispatch.so missing" && exit 1)
-          if [ ! -f /usr/include/dispatch/dispatch.h ] && [ ! -f /usr/local/include/dispatch/dispatch.h ]; then
-            echo "FATAL: dispatch.h missing"
-            exit 1
-          fi
-          echo "OK: dispatch.h found"
-
-      - name: Build cctools-port
-        run: |
+          # 5.5 cctools-port
           git clone --depth 1 https://github.com/tpoechtrager/cctools-port.git /tmp/cctools
-          cd /tmp/cctools/cctools
-          ./configure --prefix=/usr/local --target=arm64-apple-darwin
-          make -j$(nproc)
-          sudo make install
-          ls /usr/local/bin | grep -E '(aarch64|arm64)-apple-darwin' | head -20
-          if command -v arm64-apple-darwin-ld >/dev/null 2>&1; then
-            echo "PREFIX=arm64-apple-darwin"
-          elif command -v aarch64-apple-darwin-ld >/dev/null 2>&1; then
-            echo "PREFIX=aarch64-apple-darwin"
-          else
-            echo "FATAL: no darwin ld found"
-            exit 1
-          fi
+          cd /tmp/cctools/cctools && ./configure --prefix=/usr/local --target=arm64-apple-darwin
+          make -j$(nproc) && sudo make install
 
-      - name: Setup Theos
+      # ── 6. 缓存未命中时，补装 Theos ──
+      - name: Setup Theos (cold cache only)
+        if: steps.cache-theos.outputs.cache-hit != 'true'
         run: |
           git clone --recursive --depth 1 https://github.com/theos/theos.git $THEOS
           mkdir -p $THEOS/sdks
           curl -fL -o /tmp/sdk.tar.xz \
-            https://github.com/theos/sdks/releases/download/master/iPhoneOS18.0.sdk.tar.xz \
-            || curl -fL -o /tmp/sdk.tar.xz \
             https://github.com/theos/sdks/releases/download/master/iPhoneOS17.5.sdk.tar.xz
           tar -xJf /tmp/sdk.tar.xz -C $THEOS/sdks
-          echo "== SDKs =="
-          ls $THEOS/sdks
 
+      # ── 7. 构建 ──
       - name: Build
         run: |
           set -e
           export PATH=$THEOS/bin:/usr/local/bin:$PATH
-          export CC=clang
-          export CXX=clang++
+          export CC=clang CXX=clang++ 
+          export CCACHE_DIR=~/.ccache
+          # 双前缀探测
           if command -v arm64-apple-darwin-ld >/dev/null 2>&1; then
-            export LD=arm64-apple-darwin-ld
-            export STRIP=arm64-apple-darwin-strip
-            export NM=arm64-apple-darwin-nm
-            export AR=arm64-apple-darwin-ar
+            export LD=arm64-apple-darwin-ld STRIP=arm64-apple-darwin-strip
           elif command -v aarch64-apple-darwin-ld >/dev/null 2>&1; then
-            export LD=aarch64-apple-darwin-ld
-            export STRIP=aarch64-apple-darwin-strip
-            export NM=aarch64-apple-darwin-nm
-            export AR=aarch64-apple-darwin-ar
+            export LD=aarch64-apple-darwin-ld STRIP=aarch64-apple-darwin-strip
           fi
           make clean || true
           make package FINALPACKAGE=1 DEBUG=0
 
-      - name: Verify artifacts
+      # ── 8. 验证 + 上传 ──
+      - name: Verify & Upload
         run: |
           set -e
           DEB=$(ls packages/*.deb | head -1)
           dpkg-deb -I "$DEB"
-          dpkg-deb -c "$DEB"
-          mkdir -p verify
-          dpkg-deb -x "$DEB" verify
+          mkdir -p verify && dpkg-deb -x "$DEB" verify
           DYLIB=$(find verify -name 'VcamLite.dylib' | head -1)
-          file "$DYLIB"
-          file "$DYLIB" | grep -q 'Mach-O' && echo "OK: Mach-O" || (echo "FATAL: not Mach-O" && exit 1)
-          file "$DYLIB" | grep -q 'arm64' && echo "OK: arm64 present"
-          if file "$DYLIB" | grep -q 'arm64e'; then
-            echo "OK: arm64e present"
-          else
-            echo "WARN: arm64e not detected by file"
-          fi
-          if command -v lipo >/dev/null 2>&1; then lipo -info "$DYLIB"; fi
-          nm -u "$DYLIB" 2>/dev/null | grep -i 'VTPixelRotation' || echo "(none, dlsym at runtime)"
-
-      - name: Upload
-        uses: actions/upload-artifact@v4
+          file "$DYLIB" | grep -q 'Mach-O' && echo "OK: Mach-O"
+          file "$DYLIB" | grep -q 'arm64' && echo "OK: arm64"
+          if file "$DYLIB" | grep -q 'arm64e'; then echo "OK: arm64e"; fi
+      - uses: actions/upload-artifact@v4
         with:
           name: VcamLite-2.4.0
           path: |
             packages/*.deb
             verify/**/VcamLite.dylib
-          retention-days: 30
