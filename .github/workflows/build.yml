@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # ── 1. 恢复 ccache ──
+      # ── 1. ccache 缓存 ──
       - name: Restore ccache
         uses: actions/cache@v4
         with:
@@ -22,7 +22,7 @@ jobs:
           key: ccache-${{ runner.os }}-${{ github.sha }}
           restore-keys: ccache-${{ runner.os }}-
 
-      # ── 2. 恢复编译好的依赖（/usr/local） ──
+      # ── 2. 编译好的依赖（/usr/local） ──
       - name: Restore compiled deps
         id: cache-deps
         uses: actions/cache@v4
@@ -30,7 +30,7 @@ jobs:
           path: /usr/local
           key: deps-${{ runner.os }}-v1
 
-      # ── 3. 恢复 Theos + SDK ──
+      # ── 3. Theos + SDK ──
       - name: Restore Theos
         id: cache-theos
         uses: actions/cache@v4
@@ -39,9 +39,8 @@ jobs:
           key: theos-${{ runner.os }}-${{ hashFiles('Makefile', 'control') }}
           restore-keys: theos-${{ runner.os }}-
 
-      # ── 4. 基础 apt（仅当缓存未命中时才需要） ──
+      # ── 4. 基础 apt（缓存命中也要装系统库，但很快） ──
       - name: Install Linux deps (base)
-        if: steps.cache-deps.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -50,7 +49,7 @@ jobs:
             libtinfo-dev libncurses-dev xz-utils dpkg fakeroot \
             git curl pkg-config libxml2-dev libbz2-dev libbsd-dev ccache
 
-      # ── 5. 仅在缓存未命中时，才编译 ldid / libtapi / BlocksRuntime / libdispatch / cctools-port ──
+      # ── 5. 冷缓存：编译 ldid / libtapi / BlocksRuntime / libdispatch / cctools-port ──
       - name: Build dependencies (cold cache only)
         if: steps.cache-deps.outputs.cache-hit != 'true'
         run: |
@@ -70,12 +69,21 @@ jobs:
           cd /tmp/blocksruntime && ./configure --prefix=/usr/local CC=$(which clang)
           make -j$(nproc) && sudo make install
 
-          # 5.4 libdispatch — 应用上游补丁修复 -Wsign-conversion，而不是堆砌 -Wno-
+          # 5.4 libdispatch — 用源码补丁修 -Wsign-conversion，而非 -Wno- 标志
           git clone --depth 1 --branch swift-5.10.1-RELEASE \
             https://github.com/apple/swift-corelibs-libdispatch.git /tmp/libdispatch
           cd /tmp/libdispatch
-          # ★ 补丁：修复 event_epoll.c 的 signedness 警告
-          sed -i 's/return dmn->dmn_events & ~dmn->dmn_disarmed_events;/uint32_t events = dmn->dmn_events; uint16_t disarmed_events = dmn->dmn_disarmed_events; return events \& ~(uint32_t)disarmed_events;/' src/event/event_epoll.c
+          # 补丁：修复 event_epoll.c 的 signedness 警告
+          python3 - <<'PY'
+          import re
+          p = 'src/event/event_epoll.c'
+          s = open(p).read()
+          old = 'return dmn->dmn_events & ~dmn->dmn_disarmed_events;'
+          new = 'uint32_t events = dmn->dmn_events; uint16_t disarmed_events = dmn->dmn_disarmed_events; return events & ~(uint32_t)disarmed_events;'
+          if old not in s:
+              raise SystemExit('patch target not found')
+          open(p, 'w').write(s.replace(old, new))
+          PY
           cmake -B build -G Ninja \
             -DCMAKE_C_COMPILER=$(which clang) \
             -DCMAKE_CXX_COMPILER=$(which clang++) \
@@ -90,7 +98,7 @@ jobs:
           cd /tmp/cctools/cctools && ./configure --prefix=/usr/local --target=arm64-apple-darwin
           make -j$(nproc) && sudo make install
 
-      # ── 6. 缓存未命中时，补装 Theos ──
+      # ── 6. 冷缓存：安装 Theos + SDK ──
       - name: Setup Theos (cold cache only)
         if: steps.cache-theos.outputs.cache-hit != 'true'
         run: |
@@ -105,7 +113,7 @@ jobs:
         run: |
           set -e
           export PATH=$THEOS/bin:/usr/local/bin:$PATH
-          export CC=clang CXX=clang++ 
+          export CC=clang CXX=clang++
           export CCACHE_DIR=~/.ccache
           # 双前缀探测
           if command -v arm64-apple-darwin-ld >/dev/null 2>&1; then
