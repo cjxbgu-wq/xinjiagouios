@@ -18,53 +18,38 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      # ★ 新增：修复 Windows push 上来丢失的可执行位
+      - name: Fix script permissions
+        run: |
+          find layout -type f \( -name 'postinst' -o -name 'preinst' -o -name 'postrm' -o -name 'prerm' \) -exec chmod 755 {} \;
+          echo "=== DEBIAN scripts ==="
+          ls -la layout/DEBIAN/ 2>/dev/null || echo "(no layout/DEBIAN)"
+
       - name: Install packaging tools
         run: |
           brew install dpkg ldid 2>/dev/null || brew install --HEAD ldid 2>/dev/null || true
-          which dpkg-deb || echo "WARN: dpkg-deb missing"
-          which ldid || echo "WARN: ldid missing (Theos bundles one)"
 
       - name: Setup Theos + SDK from Xcode
         run: |
           git clone --recursive --depth 1 https://github.com/theos/theos.git $THEOS
           mkdir -p $THEOS/sdks
-
-          # ★ 直接使用 Xcode 自带的 iPhoneOS SDK，不再从 theos/sdks 下载
           SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
           SDK_VERSION=$(xcrun --sdk iphoneos --show-sdk-version)
           echo "Xcode iPhoneOS SDK: $SDK_VERSION"
-          echo "Path: $SDK_PATH"
-          test -d "$SDK_PATH" || (echo "FATAL: SDK not found" && exit 1)
-
-          # 符号链接到 Theos sdks 目录
           ln -s "$SDK_PATH" "$THEOS/sdks/iPhoneOS${SDK_VERSION}.sdk"
-
-          echo "=== Theos SDKs ==="
           ls -la $THEOS/sdks/
-          echo "=== SDK sanity check ==="
-          ls $THEOS/sdks/iPhoneOS${SDK_VERSION}.sdk/System/Library/Frameworks | head -5
-          test -f $THEOS/sdks/iPhoneOS${SDK_VERSION}.sdk/usr/lib/libSystem.tbd \
-            && echo "OK: libSystem.tbd present" \
-            || echo "WARN: libSystem.tbd missing"
-          xcodebuild -showsdks 2>/dev/null | head -20 || true
 
       - name: Verify source files
         run: |
           ls -la
           for f in VcamLite.m Makefile control VcamLite.plist; do
-            if [ ! -f "$f" ]; then
-              echo "ERROR: $f 不存在"
-              exit 1
-            fi
+            [ -f "$f" ] || (echo "ERROR: $f 不存在" && exit 1)
           done
-          echo "All required files present."
 
       - name: Build package
         run: |
           export PATH=$THEOS/bin:/usr/local/bin:$PATH
-          # 双保险：SYSROOT 也指向 Xcode SDK
           export SYSROOT=$(xcrun --sdk iphoneos --show-sdk-path)
-          echo "Using SYSROOT: $SYSROOT"
           make clean || true
           make package FINALPACKAGE=1 DEBUG=0
 
@@ -72,14 +57,12 @@ jobs:
         run: |
           set -e
           DEB=$(ls packages/*.deb | head -1)
-          echo "== DEB =="
           dpkg-deb -I "$DEB"
           mkdir -p verify && dpkg-deb -x "$DEB" verify
           DYLIB=$(find verify -name 'VcamLite.dylib' | head -1)
-          echo "== DYLIB =="
           lipo -info "$DYLIB"
           lipo -info "$DYLIB" | grep -q 'arm64' && echo "OK: arm64"
-          lipo -info "$DYLIB" | grep -q 'arm64e' && echo "OK: arm64e" || echo "WARN: arm64e missing"
+          lipo -info "$DYLIB" | grep -q 'arm64e' && echo "OK: arm64e"
 
       - name: Upload deb artifact
         uses: actions/upload-artifact@v4
